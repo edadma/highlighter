@@ -489,8 +489,9 @@ class RealWorldGrammarTests extends AnyFreeSpec with Matchers {
   "xml" - {
 
     "grammar loads with no compile warnings despite malformed captures block" in {
+      // Its one warning is the embedded Java it includes by scope name, which no registry here holds.
       val hl = loadGrammar("xml")
-      hl.loadWarnings shouldBe empty
+      hl.loadWarnings shouldBe List("include skipped: source.java — no grammar with scope name source.java is loaded")
     }
 
     "open tag name highlights" in {
@@ -701,6 +702,52 @@ class RealWorldGrammarTests extends AnyFreeSpec with Matchers {
       val hl = Highlighter.fromJson(good, ClassMode("hl-"))
         .getOrElse(fail("good grammar should load"))
       hl.loadWarnings shouldBe empty
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────
+  // Grammars that embed one another by scope name, through a shared
+  // registry — the including grammar loaded first, as a directory
+  // listing may well load it.
+  // ─────────────────────────────────────────────────────────────────
+
+  "includes across grammars" - {
+
+    def registered(names: String*): List[Highlighter] = {
+      val registry = GrammarRegistry()
+      names.toList.map { name =>
+        val txt = scala.io.Source.fromFile(s"test-grammars/$name.tmLanguage.json").mkString
+        Highlighter.fromJson(txt, ClassMode("hl-"), registry).getOrElse(fail(s"failed to load $name"))
+      }
+    }
+
+    def scopesOf(h: Highlighter, code: String, text: String): List[String] =
+      h.tokens(code).flatten.find(_.text == text).getOrElse(fail(s"no token reads '$text'")).scopes
+
+    "a fettle template highlights the fettle inside a ${…} hole" in {
+      val tmpl = registered("fettle-template", "fettle").head
+      scopesOf(tmpl, "port ${base + 1}", "1") shouldBe
+        List("text.fettle-template", "meta.embedded.expression.fettle-template", "constant.numeric.integer.decimal.fettle")
+      tmpl.loadWarnings shouldBe empty
+    }
+
+    "a fettle template highlights the fettle on a directive line" in {
+      val tmpl = registered("fettle-template", "fettle").head
+      scopesOf(tmpl, "@for h in hosts", "in") shouldBe
+        List("text.fettle-template", "meta.preprocessor.directive.fettle-template", "keyword.control.fettle")
+    }
+
+    "a fettle template without the fettle grammar loaded leaves the hole's text plain, and says why" in {
+      val tmpl = registered("fettle-template").head
+      scopesOf(tmpl, "${base + 1}", "base + 1") shouldBe
+        List("text.fettle-template", "meta.embedded.expression.fettle-template")
+      tmpl.loadWarnings shouldBe List("include skipped: source.fettle — no grammar with scope name source.fettle is loaded")
+    }
+
+    "html embeds javascript in a <script> element when the javascript grammar is loaded" in {
+      val html = registered("html", "javascript", "css").head
+      scopesOf(html, "<script>let x = 1;</script>", "let") should contain("storage.type.js")
+      html.loadWarnings shouldBe empty
     }
   }
 }

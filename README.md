@@ -13,7 +13,7 @@ A cross-platform Scala syntax highlighter that uses VS Code-compatible TextMate 
 
 ## Features
 
-- **TextMate grammar engine** — regex state machine with begin/end patterns, captures, repository includes, `$self` references, and cycle detection
+- **TextMate grammar engine** — regex state machine with begin/end patterns, captures, repository includes, `$self` / `$base` references, includes of other grammars by scope name, and cycle detection
 - **Two rendering modes** — CSS classes with configurable prefix, or inline styles with theme colors
 - **Cross-platform** — compiles to JVM, JavaScript (Scala.js), and Native (Scala Native)
 - **Built-in themes** — OneDark and OneLight presets, or pass your own color scheme
@@ -62,6 +62,15 @@ val Right(hl) = Highlighter.fromJson(grammarJson, ClassMode("code-")): @unchecke
 println(hl.highlight("const x = 42;"))
 ```
 
+A grammar that embeds another by scope name (HTML's `{ "include": "source.js" }`) needs that grammar loaded into the same `GrammarRegistry`. Includes resolve on first use, so load order does not matter:
+
+```scala
+val registry   = GrammarRegistry()
+val Right(html) = Highlighter.fromJson(htmlJson, ClassMode("code-"), registry): @unchecked
+Highlighter.fromJson(jsJson, ClassMode("code-"), registry)
+println(html.highlight("<script>let x = 1</script>"))
+```
+
 ### Tokens instead of HTML
 
 When you render to something other than a web page — a PDF, a terminal, a GUI — take the tokens directly instead of parsing the HTML back apart. `tokens` returns one merged token list **per source line**, and `category` / `categoryOf` map a token to the same nine categories the HTML back ends use, against your own palette:
@@ -108,8 +117,8 @@ InlineMode(Theme(           // custom colors
 - `begin`/`end` patterns with `beginCaptures`, `endCaptures`, and nested `patterns`
 - `contentName` for scoping region content
 - `repository` with named rule sets
-- `include` references: `#ruleName`, `$self`
-- Recursive/cyclic includes (with cycle detection)
+- `include` references: `#ruleName`, `$self`, `$base`, and other grammars by scope name (`source.css`, `source.css#rule`) through a shared `GrammarRegistry`
+- Recursive/cyclic includes (with cycle detection), across grammars too
 - POSIX character classes (`[:alpha:]`, `[:digit:]`, etc.) translated per platform
 
 ## License

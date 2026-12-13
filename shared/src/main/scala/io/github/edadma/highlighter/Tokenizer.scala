@@ -33,7 +33,8 @@ case class ResolvedPattern(
     captures: Option[Map[String, CaptureEntry]], // match captures or beginCaptures
     innerPatternKey: Option[String],
     contentName: Option[String],
-    isSelfMarker: Boolean = false,
+    // A marker standing for every rule under this key, spliced in when the rules are matched; see `SelfMarker`.
+    splice: Option[String] = None,
     source: String = "",
     endRefers: Boolean = false,
     endLast: Boolean = false,
@@ -44,17 +45,21 @@ case class ResolvedPattern(
     if rewritten == source then regex
     else Regex.compile(rewritten, Syntax.Oniguruma).getOrElse(regex)
 
-// Sentinel pattern for $self includes -- resolved lazily at tokenization
-// time. The `regex` field is filler: every consumer filters with
-// `isSelfMarker` first so the pattern is never matched against. The
-// `\b\B` body (word-boundary AND non-word-boundary at the same
-// position) compiles cleanly under both java.util.regex and oniguruma
-// and is guaranteed never to match -- safe filler.
-private[highlighter] val SelfMarker = ResolvedPattern(
+// Sentinel pattern for an include of a whole grammar's top-level rules
+// (`$self`, `$base`, or another grammar by scope name) -- resolved lazily
+// at tokenization time, since the grammar's top level is still being
+// resolved where the include is met. The `regex` field is filler: every
+// consumer expands markers first so the pattern is never matched against.
+// The `\b\B` body (word-boundary AND non-word-boundary at the same
+// position) compiles cleanly and is guaranteed never to match -- safe filler.
+private[highlighter] def spliceMarker(key: String): ResolvedPattern = ResolvedPattern(
   name = None, regex = Regex("\\b\\B"), isBegin = false,
   endPattern = None, endRegex = None, endCaptures = None, captures = None,
-  innerPatternKey = None, contentName = None, isSelfMarker = true,
+  innerPatternKey = None, contentName = None, splice = Some(key),
 )
+
+// The outermost grammar's top-level rules: what `$base` names everywhere, and `$self` in the outermost grammar.
+private[highlighter] val SelfMarker = spliceMarker("$top")
 
 // One open `begin`/`end` pair, the grammar itself at the bottom of the stack, or a capture whose text is being
 // tokenized again.
@@ -86,19 +91,37 @@ private final class Producer:
       tokens += Token(line.substring(last, end), scopes)
       last = end
 
-class Tokenizer(grammar: Grammar):
+/** Tokenizes with `grammar`. An include naming another grammar by scope name (`source.x`, `source.x#rule`) is
+  * resolved against `grammars`, as vscode-textmate resolves it against its registry: `source.x` is that grammar's
+  * top-level rules, `source.x#rule` its repository entry `rule`. Inside an included grammar `$self` is that
+  * grammar and `$base` is still `grammar`. An include naming a grammar `grammars` does not have is skipped, with a
+  * [[loadWarnings]] entry. */
+class Tokenizer(grammar: Grammar, grammars: String => Option[Grammar] = _ => None):
   import Tokenizer.*
 
   // A position no search starts at, for "nowhere".
   private val NoPos = Int.MaxValue
 
-  private val repository: Map[String, RepositoryEntry] =
-    grammar.repository.getOrElse(Map.empty)
+  // One grammar's rules as resolution sees them. The outermost grammar's keys are its own repository names (and
+  // `$top`); an included grammar's are prefixed with its scope name, so two grammars' repositories never collide.
+  private final class GrammarRules(val grammar: Grammar, val outer: Boolean):
+    // Each entry as a pattern, made once: a `begin` rule's inner patterns are filed under a key taken from its
+    // pattern's identity, which must be the same object in every resolution pass.
+    val repositoryPatterns: Map[String, Pattern] =
+      grammar.repository.getOrElse(Map.empty).map((k, v) => k -> RepositoryEntry.toPattern(v))
 
-  // Each entry as a pattern, made once: a `begin` rule's inner patterns are filed under a key taken from its
-  // pattern's identity, which must be the same object in every resolution pass.
-  private val repositoryPatterns: Map[String, Pattern] =
-    repository.map((k, v) => k -> RepositoryEntry.toPattern(v))
+    def key(name: String): String = if outer then name else s"${grammar.scopeName}\u0000$name"
+
+    val topKey: String = key("$top")
+
+  private val outerRules = GrammarRules(grammar, outer = true)
+
+  // Every other grammar an include has named, looked up once: `None` for one `grammars` does not have.
+  private val includedRules = mutable.Map[String, Option[GrammarRules]]()
+
+  private def rulesOf(scopeName: String): Option[GrammarRules] =
+    if scopeName == grammar.scopeName then Some(outerRules)
+    else includedRules.getOrElseUpdate(scopeName, grammars(scopeName).map(GrammarRules(_, outer = false)))
 
   private val resolvedCache = mutable.Map[String, List[ResolvedPattern]]()
   // Snapshot of the prior pass's cache. Consulted ONLY when the current
@@ -118,6 +141,12 @@ class Tokenizer(grammar: Grammar):
   private val warningsBuf = mutable.ListBuffer[String]()
 
   def loadWarnings: List[String] = warningsBuf.toList
+
+  // Include warnings already recorded: resolution runs in several passes and each would repeat them.
+  private val warned = mutable.Set[String]()
+
+  private def warnOnce(msg: String): Unit =
+    if warned.add(msg) then warningsBuf += msg
 
   // Ends that name their begin's groups, compiled once per distinct result.
   private val endsCache = mutable.Map[String, Option[Regex]]()
@@ -147,7 +176,7 @@ class Tokenizer(grammar: Grammar):
       iters += 1
       fallbackCache = resolvedCache.toMap
       resolvedCache.clear()
-      resolveAndCache("$top", grammar.patterns, Set.empty)
+      resolveAndCache("$top", grammar.patterns, Set.empty, outerRules)
       val after = sizeMap
       done = after == beforeSizes
       beforeSizes = after
@@ -178,87 +207,120 @@ class Tokenizer(grammar: Grammar):
     * of recursing forever. The key itself is added to visited inside the
     * resolution call (via `resolveOne`'s `newVisited`), so nothing is
     * lost. */
-  private def resolveAndCache(key: String, patterns: List[Pattern], visited: Set[String]): List[ResolvedPattern] =
+  private def resolveAndCache(
+      key: String, patterns: List[Pattern], visited: Set[String], g: GrammarRules,
+  ): List[ResolvedPattern] =
     resolvedCache.get(key) match
       case Some(cached) => cached
       case None =>
-        val result = resolvePatterns(patterns, visited + key)
+        val result = resolvePatterns(patterns, visited + key, g)
         resolvedCache(key) = result
         result
 
-  private def resolvePatterns(patterns: List[Pattern], visited: Set[String]): List[ResolvedPattern] =
-    patterns.flatMap(resolveOne(_, visited))
+  private def resolvePatterns(patterns: List[Pattern], visited: Set[String], g: GrammarRules): List[ResolvedPattern] =
+    patterns.flatMap(resolveOne(_, visited, g))
 
   // The rules of every capture that has `patterns`, filed under the capture's own key.
-  private def captureLists(caps: Option[Map[String, CaptureEntry]], visited: Set[String]): Unit =
-    caps.foreach(_.values.foreach(c => c.patterns.foreach(ps => resolveAndCache(captureKey(c), ps, visited))))
+  private def captureLists(caps: Option[Map[String, CaptureEntry]], visited: Set[String], g: GrammarRules): Unit =
+    caps.foreach(_.values.foreach(c => c.patterns.foreach(ps => resolveAndCache(captureKey(c), ps, visited, g))))
 
-  private def resolveOne(p: Pattern, visited: Set[String]): List[ResolvedPattern] =
+  // An include of `target`'s top-level rules: a marker, spliced when matched. The outermost grammar's top level is
+  // resolved by the construction itself; another grammar's is resolved here, unless this is already inside it.
+  private def includeTop(target: GrammarRules, visited: Set[String]): List[ResolvedPattern] =
+    if target.outer then List(SelfMarker)
+    else
+      if !visited.contains(target.topKey) then
+        resolveAndCache(target.topKey, target.grammar.patterns, visited, target)
+      List(spliceMarker(target.topKey))
+
+  // An include of the repository entry `name` of grammar `g`.
+  private def includeEntry(g: GrammarRules, name: String, visited: Set[String]): List[ResolvedPattern] =
+    val key = g.key(name)
+    if visited.contains(key) then
+      // Cycle: substitute the previous pass's resolution if any. This
+      // is what makes fixed-point iteration converge -- see
+      // `fallbackCache` for the rationale.
+      fallbackCache.getOrElse(key, Nil)
+    else
+      resolvedCache.get(key) match
+        case Some(cached) => cached
+        case None =>
+          g.repositoryPatterns.get(name) match
+            case Some(pat) =>
+              val result = resolveOne(pat, visited + key, g)
+              resolvedCache(key) = result
+              result
+            case None => Nil
+
+  private def resolveOne(p: Pattern, visited: Set[String], g: GrammarRules): List[ResolvedPattern] =
     p.include match
-      // `$base` is the grammar a document is highlighted with, which for a grammar on its own is this one.
-      case Some("$self") | Some("$base") =>
-        // Return marker -- resolved lazily at tokenization time
-        List(SelfMarker)
+      // `$base` is the grammar a document is highlighted with: the outermost one, wherever the include is met.
+      case Some("$base") => List(SelfMarker)
 
-      case Some(ref) if ref.startsWith("#") =>
-        val key = ref.drop(1)
-        if visited.contains(key) then
-          // Cycle: substitute the previous pass's resolution if any. This
-          // is what makes fixed-point iteration converge -- see
-          // `fallbackCache` for the rationale.
-          fallbackCache.getOrElse(key, Nil)
-        else
-          resolvedCache.get(key) match
-            case Some(cached) => cached
-            case None =>
-              repositoryPatterns.get(key) match
-                case Some(pat) =>
-                  val newVisited = visited + key
-                  val result = resolveOne(pat, newVisited)
-                  resolvedCache(key) = result
-                  result
-                case None => Nil
+      case Some("$self") => includeTop(g, visited)
 
-      case Some(_) => Nil
+      case Some(ref) if ref.startsWith("#") => includeEntry(g, ref.drop(1), visited)
+
+      // Another grammar, by scope name: its top level, or with `#name` its repository entry `name`.
+      case Some(ref) =>
+        val (scopeName, entry) = ref.indexOf('#') match
+          case -1 => (ref, None)
+          case i  => (ref.take(i), Some(ref.drop(i + 1)))
+        rulesOf(scopeName) match
+          case None =>
+            warnOnce(s"include skipped: $ref — no grammar with scope name $scopeName is loaded")
+            Nil
+          case Some(target) =>
+            entry match
+              case None => includeTop(target, visited)
+              case Some(name) =>
+                if !target.repositoryPatterns.contains(name) then
+                  warnOnce(s"include skipped: $ref — grammar $scopeName has no repository entry $name")
+                includeEntry(target, name, visited)
 
       case None =>
         if p.`match`.isDefined then
           val src = p.`match`.get
           compileRegex(src).toList.map { r =>
-            captureLists(p.captures, visited)
+            captureLists(p.captures, visited, g)
             ResolvedPattern(p.name, r, isBegin = false, None, None, None, p.captures, None, None, source = src)
           }
         else if p.begin.isDefined then
           val src = p.begin.get
           compileRegex(src).toList.map { r =>
             val innerKey = s"inner_${System.identityHashCode(p)}"
-            p.patterns.foreach(ps => resolveAndCache(innerKey, ps, visited))
+            p.patterns.foreach(ps => resolveAndCache(innerKey, ps, visited, g))
             // `end` is compiled once, unless it names the begin match's groups.
             val refers   = p.end.exists(hasBackReferences)
             val endRegex = if refers then None else p.end.flatMap(compileRegex)
             // `captures` stands for whichever of `beginCaptures` and `endCaptures` is absent.
             val beginCaps = p.beginCaptures.orElse(p.captures)
             val endCaps   = p.endCaptures.orElse(p.captures)
-            captureLists(beginCaps, visited)
-            captureLists(endCaps, visited)
+            captureLists(beginCaps, visited, g)
+            captureLists(endCaps, visited, g)
             ResolvedPattern(
               p.name, r, isBegin = true, p.end, endRegex, endCaps, beginCaps, Some(innerKey), p.contentName,
               source = src, endRefers = refers, endLast = p.endLast,
             )
           }
         else if p.patterns.isDefined then
-          resolvePatterns(p.patterns.get, visited)
+          resolvePatterns(p.patterns.get, visited, g)
         else
           Nil
 
-  // The rules in force under a key, as matched: every `$self` marker expanded.
+  // The rules in force under a key, as matched: every marker expanded.
   private def rulesFor(key: String): Array[ResolvedPattern] =
-    liveCache.getOrElseUpdate(
-      key,
-      (if key == "$top" then topPatterns else resolvedCache.getOrElse(key, Nil))
-        .flatMap(rp => if rp.isSelfMarker then topPatterns.filterNot(_.isSelfMarker) else List(rp))
-        .toArray,
-    )
+    liveCache.getOrElseUpdate(key, expand(key, Set(key)).toArray)
+
+  // The rules under `key` with each marker replaced by the rules under its key. A key already being expanded adds
+  // nothing again -- its rules are already in the list, earlier, and would never be the first to match -- which is
+  // also what ends grammars including one another.
+  private def expand(key: String, seen: Set[String]): List[ResolvedPattern] =
+    (if key == "$top" then topPatterns else resolvedCache.getOrElse(key, Nil)).flatMap { rp =>
+      rp.splice match
+        case Some(target) => if seen.contains(target) then Nil else expand(target, seen + target)
+        case None         => List(rp)
+    }
 
   def tokenize(text: String): List[List[Token]] =
     val stack = mutable.ArrayBuffer[Frame](

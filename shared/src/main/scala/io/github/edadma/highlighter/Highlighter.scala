@@ -2,17 +2,20 @@ package io.github.edadma.highlighter
 
 import zio.json.*
 
-class Highlighter(grammar: Grammar, mode: RenderMode = ClassMode()):
-  private val tokenizer = new Tokenizer(grammar)
+/** Highlights with `grammar`. An include of another grammar by scope name is resolved against `registry` — on
+  * first use (the first `highlight`, `tokens` or `loadWarnings`), so the grammars it names may be added to the
+  * registry after this highlighter is made. */
+class Highlighter(grammar: Grammar, mode: RenderMode = ClassMode(), registry: GrammarRegistry = GrammarRegistry()):
+  private lazy val tokenizer = new Tokenizer(grammar, registry.grammar)
 
   /** Diagnostic warnings collected while resolving the grammar's patterns —
-    * every regex that failed to compile (typically because it uses
-    * Oniguruma syntax that java.util.regex doesn't accept) lands here.
-    * Empty list means "every pattern compiled cleanly".
+    * every regex that failed to compile, and every include skipped because
+    * it names a grammar the registry does not have (or a repository entry
+    * that grammar does not have). Empty list means "every pattern compiled
+    * and every include resolved".
     *
-    * Tools should print these once (see `Highlighter.fromJson` for the
-    * convenience constructor that does that automatically). The buffer
-    * is captured at construction time so reading this is free.
+    * Tools should print these once. They are collected when the grammar is
+    * resolved, on first use; reading them again is free.
     */
   def loadWarnings: List[String] = tokenizer.loadWarnings
 
@@ -117,5 +120,9 @@ class Highlighter(grammar: Grammar, mode: RenderMode = ClassMode()):
 
 
 object Highlighter:
-  def fromJson(json: String, mode: RenderMode = ClassMode()): Either[String, Highlighter] =
-    json.fromJson[Grammar].map(g => new Highlighter(g, mode))
+  /** Parse a grammar and make a highlighter for it. The grammar is added to `registry`, so the other highlighters
+    * sharing that registry can include it by its scope name, and it can include theirs. */
+  def fromJson(
+      json: String, mode: RenderMode = ClassMode(), registry: GrammarRegistry = GrammarRegistry(),
+  ): Either[String, Highlighter] =
+    registry.addJson(json).map(g => new Highlighter(g, mode, registry))

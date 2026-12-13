@@ -870,4 +870,142 @@ class Tests extends AnyFreeSpec with Matchers {
       h.categoryOf(h.tokens("\"hi\"").head.head) shouldBe "string"
     }
   }
+
+  // An include naming another grammar by scope name, resolved against the registry the highlighter was given, as
+  // vscode-textmate resolves it against its own.
+  "includes of other grammars" - {
+    val outer = """{
+      "scopeName": "source.a",
+      "patterns": [
+        { "match": "\\ba\\b", "name": "keyword.a" },
+        { "begin": "\\[", "end": "\\]", "name": "meta.whole.a", "patterns": [ { "include": "source.b" } ] },
+        { "begin": "<", "end": ">", "name": "meta.entry.a", "patterns": [ { "include": "source.b#num" } ] },
+        { "begin": "\\{", "end": "\\}", "name": "meta.unknown.a", "patterns": [ { "include": "source.nope" } ] },
+        { "begin": "\\(", "end": "\\)", "name": "meta.missing.a", "patterns": [ { "include": "source.b#missing" } ] }
+      ]
+    }"""
+    val inner = """{
+      "scopeName": "source.b",
+      "patterns": [
+        { "include": "#num" },
+        { "match": "\\bb\\b", "name": "string.b" },
+        { "begin": "\\|", "end": "\\|", "name": "meta.base.b", "patterns": [ { "include": "$base" } ] },
+        { "begin": "!", "end": "!", "name": "meta.self.b", "patterns": [ { "include": "$self" } ] }
+      ],
+      "repository": {
+        "num": { "match": "\\d+", "name": "constant.numeric.b" }
+      }
+    }"""
+
+    // A highlighter for the first grammar, every grammar in one registry, added in the order given.
+    def registered(grammars: String*): Highlighter =
+      val registry = GrammarRegistry()
+      val hls = grammars.map(g =>
+        Highlighter.fromJson(g, ClassMode("hl-"), registry) match
+          case Right(h)  => h
+          case Left(err) => fail(s"the grammar should load: $err")
+      )
+      hls.head
+
+    "a scope name includes that grammar's top-level rules" in {
+      val h = registered(outer, inner)
+      scopesOfToken(h, "[b 7]", "b") shouldBe "source.a meta.whole.a string.b"
+      scopesOfToken(h, "[b 7]", "7") shouldBe "source.a meta.whole.a constant.numeric.b"
+    }
+
+    "scope#key includes that grammar's repository entry, and nothing else of it" in {
+      val h = registered(outer, inner)
+      scopesOfToken(h, "<7 b>", "7") shouldBe "source.a meta.entry.a constant.numeric.b"
+      scopesOfToken(h, "<7 b>", " b>") shouldBe "source.a meta.entry.a"
+    }
+
+    "the included grammar's own repository includes are its own, not the outer grammar's" in {
+      // `#num` inside source.b names source.b's entry; source.a has no `num`.
+      val h = registered(outer, inner)
+      scopesOfToken(h, "[42]", "42") shouldBe "source.a meta.whole.a constant.numeric.b"
+    }
+
+    "a grammar may be added to the registry after the highlighter that includes it is made" in {
+      val registry = GrammarRegistry()
+      val h = Highlighter.fromJson(outer, ClassMode("hl-"), registry).getOrElse(fail("outer should load"))
+      registry.addJson(inner).isRight shouldBe true
+      scopesOfToken(h, "[b]", "b") shouldBe "source.a meta.whole.a string.b"
+      h.loadWarnings.filter(_.contains("scope name source.b ")) shouldBe empty
+    }
+
+    "an include of a grammar that is not loaded is skipped, with a load warning" in {
+      val h = registered(outer, inner)
+      scopesOfToken(h, "{a 7}", "{a 7}") shouldBe "source.a meta.unknown.a"
+      h.loadWarnings.filter(_.contains("source.nope")) shouldBe
+        List("include skipped: source.nope — no grammar with scope name source.nope is loaded")
+    }
+
+    "without a registry every include of another grammar is skipped and warned of once" in {
+      val h = classHl(outer)
+      h.highlight("[b] a") shouldBe """[b] <span class="hl-keyword">a</span>"""
+      h.loadWarnings.count(_.startsWith("include skipped: source.b —")) shouldBe 1
+      h.loadWarnings.count(_.startsWith("include skipped: source.b#missing —")) shouldBe 1
+      h.loadWarnings.count(_.contains("source.nope")) shouldBe 1
+    }
+
+    "an include of a repository entry the grammar does not have is skipped, with a load warning" in {
+      val h = registered(outer, inner)
+      scopesOfToken(h, "(7)", "(7)") shouldBe "source.a meta.missing.a"
+      h.loadWarnings.filter(_.contains("#missing")) shouldBe
+        List("include skipped: source.b#missing — grammar source.b has no repository entry missing")
+    }
+
+    "$base inside an included grammar is the outermost grammar" in {
+      val h = registered(outer, inner)
+      scopesOfToken(h, "[|a|]", "a") shouldBe "source.a meta.whole.a meta.base.b keyword.a"
+    }
+
+    "$self inside an included grammar is that grammar" in {
+      val h = registered(outer, inner)
+      scopesOfToken(h, "[!a b!]", "b") shouldBe "source.a meta.whole.a meta.self.b string.b"
+      scopesOfToken(h, "[!a b!]", "!a ") shouldBe "source.a meta.whole.a meta.self.b"
+    }
+
+    "grammars that include one another resolve, and end" in {
+      val m1 = """{
+        "scopeName": "source.m1",
+        "patterns": [
+          { "match": "x", "name": "keyword.m1" },
+          { "include": "source.m2" },
+          { "begin": "\\[", "end": "\\]", "name": "meta.m1", "patterns": [ { "include": "source.m2" } ] }
+        ]
+      }"""
+      val m2 = """{
+        "scopeName": "source.m2",
+        "patterns": [
+          { "match": "y", "name": "string.m2" },
+          { "include": "source.m1" },
+          { "include": "source.m2" },
+          { "begin": "\\(", "end": "\\)", "name": "meta.m2", "patterns": [ { "include": "source.m1" } ] }
+        ]
+      }"""
+      val h = registered(m1, m2)
+      scopesOfToken(h, "x y", "x") shouldBe "source.m1 keyword.m1"
+      scopesOfToken(h, "x y", "y") shouldBe "source.m1 string.m2"
+      scopesOfToken(h, "[(x y)]", "x") shouldBe "source.m1 meta.m1 meta.m2 keyword.m1"
+      scopesOfToken(h, "[(x y)]", "y") shouldBe "source.m1 meta.m1 meta.m2 string.m2"
+      h.loadWarnings shouldBe empty
+      // The other way round: the same pair, highlighted with m2.
+      val h2 = registered(m2, m1)
+      scopesOfToken(h2, "(x)", "x") shouldBe "source.m2 meta.m2 keyword.m1"
+    }
+
+    "an include of the outer grammar by its own scope name is its top level" in {
+      val g = """{
+        "scopeName": "source.own",
+        "patterns": [
+          { "match": "k", "name": "keyword.own" },
+          { "begin": "\\(", "end": "\\)", "name": "meta.own", "patterns": [ { "include": "source.own" } ] }
+        ]
+      }"""
+      val h = classHl(g)
+      scopesOfToken(h, "((k))", "k") shouldBe "source.own meta.own meta.own keyword.own"
+      h.loadWarnings shouldBe empty
+    }
+  }
 }
