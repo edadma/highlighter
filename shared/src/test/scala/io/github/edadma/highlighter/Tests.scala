@@ -458,6 +458,20 @@ class Tests extends AnyFreeSpec with Matchers {
       result should include("hl-keyword")
     }
 
+    "a regex that fails to compile is warned of once, however many resolution passes meet it" in {
+      // the $self include makes the grammar cyclic, so resolution runs more than one pass over the bad pattern
+      val grammar = """{
+        "scopeName": "source.badrx2",
+        "patterns": [
+          { "match": "[invalid", "name": "keyword.bad" },
+          { "begin": "\\(", "end": "\\)", "patterns": [{ "include": "$self" }] }
+        ]
+      }"""
+      val Right(hl) = Highlighter.fromJson(grammar, ClassMode("hl-")): @unchecked
+      hl.highlight("(x)")
+      hl.loadWarnings.count(_.contains("[invalid")) shouldBe 1
+    }
+
     "deeply nested $self does not stack overflow" in {
       val grammar = """{
         "scopeName": "source.deep",
@@ -650,6 +664,8 @@ class Tests extends AnyFreeSpec with Matchers {
       h.category("comment.line.x") shouldBe "comment"
       h.category("constant.numeric.x") shouldBe "number"
       h.category("constant.language.x") shouldBe "variable"
+      h.category("constant.character.escape.x") shouldBe "operator"
+      h.category("constant.other.placeholder.x") shouldBe "operator"
       h.category("entity.name.type.x") shouldBe "type"
       h.category("entity.name.function.x") shouldBe "function"
       h.category("entity.other.attribute-name.x") shouldBe "function"

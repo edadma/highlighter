@@ -197,7 +197,8 @@ class Tokenizer(grammar: Grammar, grammars: String => Option[Grammar] = _ => Non
     Regex.compile(pat, Syntax.Oniguruma) match
       case Right(r) => Some(r)
       case Left(msg) =>
-        warningsBuf += s"regex compile failed: $pat — $msg"
+        // once, like an include warning: resolution runs in several passes and each would compile it again
+        warnOnce(s"regex compile failed: $pat — $msg")
         None
 
   /** `visited` is the chain of keys currently being resolved; passing it

@@ -106,6 +106,11 @@ class Highlighter(grammar: Grammar, mode: RenderMode = ClassMode(), registry: Gr
         case "string"                                  => "string"
         case "comment"                                 => "comment"
         case "constant" if scope.contains("numeric")   => "number"
+        // An escape (`\n`) or a format placeholder (`%d`) sits inside a string: given the variable colour, as every
+        // other constant is, a C format string read almost all red. It takes the operator colour, as the One themes
+        // colour `constant.character.escape` and `keyword.operator` alike, so it stands apart from the string's ink.
+        case "constant" if scope.startsWith("constant.character.escape") ||
+              scope.startsWith("constant.other.placeholder") => "operator"
         case "constant"                                => "variable"
         case "entity" if scope.contains("name.type")   => "type"
         case "entity" if scope.contains("name.function") => "function"
