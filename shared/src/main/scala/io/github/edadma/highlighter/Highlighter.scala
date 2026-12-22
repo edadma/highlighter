@@ -45,9 +45,15 @@ class Highlighter(grammar: Grammar, mode: RenderMode = ClassMode(), registry: Gr
     * innermost scope that has a category wins, so text inside a string with an uncoloured `meta.…` scope of its
     * own is still a string. The exception is a `punctuation.definition.…` scope — the quotes of a string, the
     * marker of a comment — which belongs to the construct it delimits: it takes the category of the nearest
-    * enclosing scope that has one, and is `punctuation` only when none does. */
+    * enclosing scope that has one, and is `punctuation` only when none does.
+    *
+    * A `meta.embedded.…` scope bounds the search: the code inside an interpolation hole (`${n + 1}` in a string) or
+    * an embedded block is coloured as code, not as the string or construct around it — the reset VS Code's themes
+    * make by giving `meta.embedded` the default foreground. A token whose own scopes inside the embedding carry no
+    * category is plain. */
   def categoryOf(token: Token): String =
-    val categorised = token.scopes.reverse.map(s => (s, scopeCategory(s))).filter(_._2.nonEmpty)
+    val inner       = token.scopes.reverse.takeWhile(s => !s.startsWith("meta.embedded"))
+    val categorised = inner.map(s => (s, scopeCategory(s))).filter(_._2.nonEmpty)
     categorised.find(!_._1.startsWith("punctuation.definition.")) match
       case Some((_, category))          => category
       case None if categorised.nonEmpty => "punctuation"

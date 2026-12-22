@@ -138,6 +138,47 @@ class Tests extends AnyFreeSpec with Matchers {
       categories("\"a@b\"") should contain(("@", "string"))
     }
 
+    "code inside an embedding is not coloured as the string around it" - {
+      val Right(hl) = Highlighter.fromJson(delimitedGrammar): @unchecked
+      val hole      = List("source.x", "string.quoted.double.x", "meta.embedded.expression.x")
+
+      "a plain name in a hole is plain" in {
+        hl.categoryOf(Token("n", hole :+ "meta.embedded.line.x" :+ "source.x")) shouldBe ""
+      }
+
+      "a keyword in a hole is a keyword" in {
+        hl.categoryOf(Token("if", hole :+ "keyword.control.x")) shouldBe "keyword"
+      }
+
+      "a string nested in a hole is a string, quotes included" in {
+        hl.categoryOf(Token("a", hole :+ "string.quoted.double.x")) shouldBe "string"
+        hl.categoryOf(Token("\"", hole :+ "string.quoted.double.x" :+ "punctuation.definition.string.begin.x"))
+          .shouldBe("string")
+      }
+
+      "the hole's own delimiter keeps the punctuation category" in {
+        hl.categoryOf(Token("${", hole :+ "punctuation.section.interpolation.begin.x")) shouldBe "punctuation"
+      }
+
+      "a definition with nothing categorised inside the embedding is punctuation, not the outer string" in {
+        hl.categoryOf(Token("$", hole :+ "punctuation.definition.variable.x")) shouldBe "punctuation"
+      }
+
+      "an embedding nested in a hole's string bounds the search again" in {
+        val inner = hole :+ "string.quoted.double.x" :+ "meta.embedded.expression.x"
+        hl.categoryOf(Token("m", inner)) shouldBe ""
+        hl.categoryOf(Token("1", inner :+ "constant.numeric.x")) shouldBe "number"
+      }
+
+      "text of the string outside the hole is still a string" in {
+        hl.categoryOf(Token("total ", hole.init)) shouldBe "string"
+      }
+
+      "a meta scope that is not an embedding still lets the string through" in {
+        hl.categoryOf(Token("x", List("source.x", "string.quoted.double.x", "meta.at.x"))) shouldBe "string"
+      }
+    }
+
     "rendered HTML agrees with categoryOf" in {
       val Right(hl) = Highlighter.fromJson(delimitedGrammar, ClassMode("hl-")): @unchecked
       hl.highlight("\"hi\"") shouldBe """<span class="hl-string">&quot;</span><span class="hl-string">hi</span><span class="hl-string">&quot;</span>"""
